@@ -1,20 +1,11 @@
 # Codex Windows Update Repair
 
-## Optional post-update, pre-start runtime synchronization
-
-For installations already configured to use relocated runtimes, add `-SyncBundledRuntime`: after registration advances, inspect statically, synchronize only actionable mismatches, verify, and start Codex manually. Running Codex, missing sources, or path mismatches stop the gate.
-
-```powershell
-.\scripts\repair-codex-update.ps1 -SyncBundledRuntime
-.\scripts\repair-codex-update.ps1 -Apply -SyncBundledRuntime
-```
-
-Install the sibling `codex-windows-bundled-plugin-repair` skill and authorize registration plus runtime/related configuration/user-environment synchronization. For a completed Store update, close Codex, preview, and authorize `scripts/sync-bundled-runtime-before-start.ps1 -Apply`. See [recovery](references/recovery.md). Browser connectivity still needs a fresh-task test after startup.
-
 Codex Windows Update Repair 是一个用于诊断和修复 Windows 上 Codex 桌面版更新卡住问题的开源 Skill，重点处理“点击更新后应用关闭，但版本没有变化”这类 Microsoft Store/MSIX 注册故障。
 Codex Windows Update Repair is an open-source skill for diagnosing and repairing stuck Codex desktop updates on Windows, especially Microsoft Store/MSIX registration failures where the app closes but the installed version does not change.
 
 [中文说明](README.md)
+
+Current version: `v0.3.0`. Runtime synchronization and independent verification are mandatory before reporting update success.
 
 ## Why this exists
 
@@ -31,6 +22,8 @@ This skill builds an evidence timeline first, then distinguishes among:
 - version disagreement between Store, the in-app update manifest, and `winget`.
 
 Repair is preview-only by default. After explicit user authorization, the script stops only desktop processes owned by the Codex Windows package and asks Windows to register the highest staged version. It does not reset, uninstall, or delete Codex data.
+
+When runtime overrides select copies outside the package, registration alone can leave a new Desktop calling an old CLI/backend, sometimes causing an "Unable to load organization settings" dialog. The repair now always synchronizes configured relocated runtimes and runs an independent verification before reporting success. All six files must match, the AppX package must remain healthy, and Desktop must remain closed. Failure returns a nonzero exit code, identifies the failed phase, saves a transcript, and tells the user not to start Codex. An unchanged version is still verified but is not reported as a new upgrade.
 
 ## When to use it
 
@@ -88,6 +81,8 @@ Review the report for sensitive information before sharing it.
 
 Run this from a standalone Windows Terminal or PowerShell window, never from the Codex integrated terminal.
 
+Install the sibling `codex-windows-bundled-plugin-repair` skill. Verification is mandatory: the compatibility switch `-SyncBundledRuntime` is still accepted, but omitting it or setting it to false cannot bypass the gate. Authorization covers registration and backup/synchronization of mismatched runtimes and related existing config/user-environment entries. Unused relocated runtimes are not enabled.
+
 Preview first:
 
 ```powershell
@@ -100,11 +95,29 @@ After saving active work, apply the repair:
 .\scripts\repair-codex-update.ps1 -Apply
 ```
 
-The script presents another high-impact confirmation. After completion, start Codex manually and verify the registered version:
+The script presents another high-impact confirmation. Start Codex manually only after exit code 0 and the final `Pre-start checks passed` marker. An intermediate registered-version message does not mean the workflow is complete. Verify the registered version:
 
 ```powershell
 Get-AppxPackage -Name OpenAI.Codex |
   Select-Object Name, Version, Status
+```
+
+Apply saves a transcript under `%LOCALAPPDATA%\OpenAI\Codex\update-repair-logs`; use `-LogPath <new-log-path>` for another new file. Preview writes no log. On failure, retain the log and failed phase rather than repeatedly registering the package. If the app package has already updated, close Codex, preview, then apply standalone runtime synchronization:
+
+```powershell
+.\scripts\sync-bundled-runtime-before-start.ps1
+.\scripts\sync-bundled-runtime-before-start.ps1 -Apply
+```
+
+A missing success marker means startup verification is unconfirmed, not that no files were copied. See [recovery](references/recovery.md). Actual Browser/Chrome control still requires a fresh-task test after startup.
+
+## Development checks
+
+These regressions mock packages, processes, and helpers. They do not register an app, stop real processes, or overwrite runtime files:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PreStartRuntimeSync.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-UpdateOrchestration.ps1
 ```
 
 ## Safety boundaries
@@ -125,6 +138,9 @@ references/diagnostics.md
 references/recovery.md
 scripts/diagnose-codex-update.ps1
 scripts/repair-codex-update.ps1
+scripts/sync-bundled-runtime-before-start.ps1
+scripts/Test-PreStartRuntimeSync.ps1
+scripts/Test-UpdateOrchestration.ps1
 README.md
 README.en.md
 ```

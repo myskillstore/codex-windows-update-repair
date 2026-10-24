@@ -4,6 +4,7 @@ param(
     [switch]$RequireAdministrator,
     [switch]$SyncBundledRuntime,
     [string]$BundledRepairScript,
+    [string]$LogPath,
 
     [ValidateRange(1, 60)]
     [int]$WaitSeconds = 10,
@@ -23,9 +24,14 @@ if ([string]::IsNullOrWhiteSpace($BundledRepairScript)) {
     $BundledRepairScript = Join-Path $PSScriptRoot '..\..\codex-windows-bundled-plugin-repair\scripts\Repair-CodexBundledPlugins.ps1'
 }
 
-if ($SyncBundledRuntime -and -not (Test-Path -LiteralPath $BundledRepairScript -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath $BundledRepairScript -PathType Leaf)) {
     throw 'Bundled repair dependency missing. Install the sibling skill or supply -BundledRepairScript before updating.'
 }
+$gateScript = Join-Path $PSScriptRoot 'sync-bundled-runtime-before-start.ps1'
+if (-not (Test-Path -LiteralPath $gateScript -PathType Leaf)) {
+    throw 'Pre-start verification script missing. Nothing was changed.'
+}
+# -SyncBundledRuntime remains accepted for existing commands. The gate is now mandatory.
 
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw 'This repair supports Windows only.'
@@ -85,7 +91,8 @@ if ($desktopProcesses.Count -gt 0) {
 if (-not $Apply) {
     Write-Host ''
     Write-Host 'Preview only. No processes were stopped and no package registration was changed.'
-    if ($SyncBundledRuntime) { Write-Host 'Plan: register update, inspect without starting CLI, synchronize actionable runtime drift, verify, then start manually.' }
+    Write-Host 'Plan: register the package, synchronize configured relocated runtimes, independently verify all six files and package status, then permit manual startup.'
+    Write-Host 'Verification also runs when the registered version does not advance. Apply saves a transcript; preview creates no files.'
     Write-Host 'Re-run from a standalone PowerShell or Windows Terminal with -Apply to continue.'
     return
 }
@@ -100,53 +107,118 @@ if ($codexAncestor) {
 }
 
 $target = "highest staged package for $PackageFamilyName"
-$operation = 'Stop the Codex desktop app and register the package'
-if ($SyncBundledRuntime) { $operation += '; back up and synchronize mismatched relocated runtimes and related existing config/user environment entries before startup' }
+$operation = 'Stop the Codex desktop app, register the package, back up and synchronize mismatched configured relocated runtimes and related existing config/user environment entries, and verify before startup'
 if (-not $PSCmdlet.ShouldProcess($target, $operation)) {
     return
 }
 
-foreach ($process in $desktopProcesses) {
-    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-}
-
-$deadline = (Get-Date).AddSeconds($WaitSeconds)
-do {
-    Start-Sleep -Milliseconds 500
-    $remaining = @(Get-CodexDesktopProcesses)
-} while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline)
-
-if ($remaining.Count -gt 0) {
-    throw "Codex desktop processes are still running after $WaitSeconds seconds. Stop them in Task Manager and retry once."
-}
-
-Start-Sleep -Seconds 2
-
+$transcriptStarted = $false
+$phase = 'prepare execution log'
 try {
-    Add-AppxPackage -RegisterByFamilyName `
-        -MainPackage $PackageFamilyName `
-        -ForceTargetApplicationShutdown `
-        -ErrorAction Stop
-} catch {
-    throw "Package registration failed: $($_.Exception.Message)"
-}
-
-$packageAfter = Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop
-$advanced = [version]$packageAfter.Version -gt [version]$packageBefore.Version
-
-[pscustomobject]@{
-    Name = $packageAfter.Name
-    PreviousVersion = $packageBefore.Version.ToString()
-    CurrentVersion = $packageAfter.Version.ToString()
-    Status = $packageAfter.Status.ToString()
-    VersionAdvanced = $advanced
-} | Format-List
-
-if (-not $advanced) {
-    Write-Warning 'Registration completed, but the package version did not advance. Do not repeat in a loop; collect diagnostics and inspect the Store/AppX events.'
-} else {
-    if ($SyncBundledRuntime) {
-        & (Join-Path $PSScriptRoot 'sync-bundled-runtime-before-start.ps1') -Apply -BundledRepairScript $BundledRepairScript -ExpectedPackageVersion $packageAfter.Version.ToString()
+    if ([string]::IsNullOrWhiteSpace($LogPath)) {
+        $logDirectory = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\update-repair-logs'
+        $logName = 'update-{0}-{1}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        $LogPath = Join-Path $logDirectory $logName
     }
-    Write-Host 'Codex update registration completed. Start Codex manually and check for any later rollout version.'
+    $LogPath = [IO.Path]::GetFullPath($LogPath)
+    if (Test-Path -LiteralPath $LogPath) { throw 'The transcript path already exists. Choose a new -LogPath; existing logs will not be overwritten.' }
+    $logDirectory = Split-Path -Parent $LogPath
+    if (-not (Test-Path -LiteralPath $logDirectory -PathType Container)) {
+        New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
+    }
+    Start-Transcript -LiteralPath $LogPath -NoClobber -ErrorAction Stop | Out-Null
+    $transcriptStarted = $true
+    Write-Host "Execution log: $LogPath"
+    Write-Host "Administrator privileges: $isAdministrator; starting version: $($packageBefore.Version)"
+    $phase = 'close Codex'
+    foreach ($process in $desktopProcesses) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+    }
+
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    do {
+        Start-Sleep -Milliseconds 500
+        $remaining = @(Get-CodexDesktopProcesses)
+    } while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline)
+
+    if ($remaining.Count -gt 0) {
+        throw "Codex desktop processes are still running after $WaitSeconds seconds. Stop them in Task Manager and retry once."
+    }
+
+    Start-Sleep -Seconds 2
+
+    $phase = 'register package'
+    try {
+        Add-AppxPackage -RegisterByFamilyName `
+            -MainPackage $PackageFamilyName `
+            -ForceTargetApplicationShutdown `
+            -ErrorAction Stop
+    } catch {
+        throw "Package registration failed: $($_.Exception.Message)"
+    }
+
+    $packageAfter = Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop
+    if (-not $packageAfter -or $packageAfter.Status.ToString() -ne 'Ok') {
+        throw 'The registered package is missing or its status is not Ok.'
+    }
+    $advanced = [version]$packageAfter.Version -gt [version]$packageBefore.Version
+    if ([version]$packageAfter.Version -lt [version]$packageBefore.Version) {
+        throw 'Package version regressed. Do not start Codex.'
+    }
+    Write-Host "Registered version: $($packageAfter.Version). Runtime verification is pending; do not start Codex yet."
+
+    $phase = 'synchronize and verify runtime'
+    # An isolated -File process provides a real exit code and one structured success result.
+    # A thrown error, silent return, malformed output, or unsuccessful result cannot become success.
+    $gateOutput = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $gateScript -Apply -Json -BundledRepairScript $BundledRepairScript -ExpectedPackageVersion $packageAfter.Version.ToString()
+    if ($LASTEXITCODE -ne 0) { throw "Pre-start verification failed (exit $LASTEXITCODE)." }
+    try { $gateResult = $gateOutput | Out-String | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "Pre-start verification returned no valid result: $($_.Exception.Message)" }
+    if ($null -eq $gateResult -or $gateResult -is [array] -or $gateResult.SchemaVersion -ne 1 -or
+        $gateResult.Outcome -ne 'Verified' -or $gateResult.RuntimeVerified -isnot [bool] -or $gateResult.RuntimeVerified -ne $true -or
+        $gateResult.VerifiedFileCount -ne 6 -or
+        $gateResult.RuntimeMode -notin @('Relocated', 'AppX') -or
+        $gateResult.PackageVersion -ne $packageAfter.Version.ToString() -or
+        $gateResult.PackageStatus -ne 'Ok') {
+        throw 'Pre-start verification did not explicitly confirm the expected package and six runtime files.'
+    }
+
+    $phase = 'final package and process check'
+    $finalPackage = Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop
+    if (-not $finalPackage -or $finalPackage.Version.ToString() -ne $packageAfter.Version.ToString() -or
+        $finalPackage.Status.ToString() -ne 'Ok') {
+        throw 'The package changed or became unhealthy after runtime verification.'
+    }
+    if (@(Get-CodexDesktopProcesses).Count -gt 0) {
+        throw 'Codex reopened during verification. Close it and rerun the standalone pre-start gate.'
+    }
+
+    [pscustomobject]@{
+        Name = $finalPackage.Name
+        PreviousVersion = $packageBefore.Version.ToString()
+        CurrentVersion = $packageAfter.Version.ToString()
+        Status = $packageAfter.Status.ToString()
+        VersionAdvanced = $advanced
+        RuntimeVerified = $true
+        RuntimeMode = $gateResult.RuntimeMode
+        LogPath = $LogPath
+    } | Format-List
+
+    Write-Host 'Pre-start checks passed.'
+    if ($advanced) {
+        Write-Host 'Codex update verified successfully. Start Codex manually; verify Browser/Chrome in a fresh task.'
+    }
+    else {
+        Write-Host 'Current-version runtime verification passed; no version advance was observed. Start Codex manually. If an update is still expected, inspect Store diagnostics instead of repeating registration.'
+    }
+}
+catch {
+    Write-Host "UPDATE NOT VERIFIED. Failed phase: $phase. Do not start Codex."
+    Write-Host 'A package may already have been registered; this does not mean its runtime is ready. Close Codex and use sync-bundled-runtime-before-start.ps1 after reviewing the error.'
+    if ($transcriptStarted) { Write-Host "Preserve execution log: $LogPath" }
+    Write-Host "Failure: $($_.Exception.Message)"
+    throw
+}
+finally {
+    if ($transcriptStarted) { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null }
 }

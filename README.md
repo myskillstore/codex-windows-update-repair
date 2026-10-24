@@ -1,20 +1,11 @@
 # Codex Windows Update Repair
 
-## 更新后、启动前的可选运行时同步
-
-对于已配置本地重定位运行时的安装，可在更新脚本中加 `-SyncBundledRuntime`：新版注册成功后先静态检查，仅同步不一致文件并复查，再手动启动 Codex。默认不启动应用；运行中的 Codex、缺失源文件或路径异常会阻止同步。
-
-```powershell
-.\scripts\repair-codex-update.ps1 -SyncBundledRuntime
-.\scripts\repair-codex-update.ps1 -Apply -SyncBundledRuntime
-```
-
-需要同时安装相邻的 `codex-windows-bundled-plugin-repair`，且授权须涵盖更新与运行时/相关配置/用户环境同步。Store 更新已经完成时，可先退出 Codex，再预览并授权执行 `scripts/sync-bundled-runtime-before-start.ps1 -Apply`。详见 [恢复流程](references/recovery.md)。浏览器连接仍须启动后在新会话验收。
-
 Codex Windows Update Repair 是一个用于诊断和修复 Windows 上 Codex 桌面版更新卡住问题的开源 Skill，重点处理“点击更新后应用关闭，但版本没有变化”这类 Microsoft Store/MSIX 注册故障。
 Codex Windows Update Repair is an open-source skill for diagnosing and repairing stuck Codex desktop updates on Windows, especially Microsoft Store/MSIX registration failures where the app closes but the installed version does not change.
 
 [English README](README.en.md)
+
+当前版本：`v0.3.0`。更新默认执行运行时同步和独立校验，全部通过后才提示成功。
 
 ## 为什么需要它
 
@@ -31,6 +22,8 @@ Windows 上的 Codex 桌面版可能同时出现多个互相矛盾的状态：�
 - Store、应用内更新清单与 `winget` 之间的版本不一致。
 
 修复阶段默认只预演。只有用户明确授权后，脚本才会关闭属于 Codex Windows 包的桌面进程，并尝试注册已经暂存的最高版本；它不会自动重置、卸载或删除 Codex 数据。
+
+如果安装配置了复制到包目录之外的运行时，仅注册新版还不够：新版界面可能继续调用旧 CLI，甚至以“无法加载组织设置”弹窗表现出来。更新脚本现在默认执行运行时同步和独立校验，六个文件与当前包匹配、AppX 状态正常且应用仍关闭后才输出 `Pre-start checks passed` 和升级成功提示。任何阶段失败都会返回非零退出码、提示不要启动，并保存执行日志；即使注册版本未变化，也会校验当前版本，但不会称为升级成功。
 
 ## 适用范围
 
@@ -88,6 +81,8 @@ git clone https://github.com/myskillstore/codex-windows-update-repair.git `
 
 必须在独立的 Windows Terminal 或 PowerShell 中运行，不能使用 Codex 内置终端。
 
+须同时安装相邻的 `codex-windows-bundled-plugin-repair`。同步校验是默认必经步骤，旧命令中的 `-SyncBundledRuntime` 仍可使用，但省略或设为 false 都不会跳过校验。授权须涵盖更新，以及不一致运行时与相关配置/用户环境条目的备份、同步。未启用的重定位运行时不会被自动启用。
+
 先预演：
 
 ```powershell
@@ -100,11 +95,29 @@ git clone https://github.com/myskillstore/codex-windows-update-repair.git `
 .\scripts\repair-codex-update.ps1 -Apply
 ```
 
-脚本还会显示一次高影响操作确认。修复完成后手动启动 Codex，并检查实际注册版本：
+脚本还会显示一次高影响操作确认。只有退出码为 0、且最后看到 `Pre-start checks passed` 时才能手动启动 Codex。不要把中途的注册版本输出当成全部完成。检查实际注册版本：
 
 ```powershell
 Get-AppxPackage -Name OpenAI.Codex |
   Select-Object Name, Version, Status
+```
+
+执行日志默认保存到 `%LOCALAPPDATA%\OpenAI\Codex\update-repair-logs`，也可通过 `-LogPath <new-log-path>` 指定新文件；预演不写日志。失败时保留日志和失败阶段，不要反复注册。若应用包已经更新，可关闭 Codex 后预演、再执行独立运行时同步：
+
+```powershell
+.\scripts\sync-bundled-runtime-before-start.ps1
+.\scripts\sync-bundled-runtime-before-start.ps1 -Apply
+```
+
+未看到成功标志表示启动前校验未确认，不代表所有文件都未复制。详见 [恢复流程](references/recovery.md)。Browser/Chrome 的实际功能仍须启动后在新会话验收。
+
+## 开发验证
+
+以下回归测试使用模拟包、进程和辅助脚本，不会注册应用、停止真实进程或覆盖运行时：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PreStartRuntimeSync.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-UpdateOrchestration.ps1
 ```
 
 ## 安全边界
@@ -125,6 +138,9 @@ references/diagnostics.md
 references/recovery.md
 scripts/diagnose-codex-update.ps1
 scripts/repair-codex-update.ps1
+scripts/sync-bundled-runtime-before-start.ps1
+scripts/Test-PreStartRuntimeSync.ps1
+scripts/Test-UpdateOrchestration.ps1
 README.md
 README.en.md
 ```
