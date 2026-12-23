@@ -17,6 +17,8 @@ The registered version is the version Windows currently launches. A newer versio
 
 The desktop executable is named `ChatGPT.exe` even when the package identity is `OpenAI.Codex`. Multiple `ChatGPT.exe` processes are normal for an Electron application; the important question is whether any process from the `OpenAI.Codex_*` WindowsApps package remains alive during registration.
 
+For a pre-start verification failure after successful registration, compare AppX event 400 (successful Register), the new package's process creation time, and the update transcript end. A desktop that starts between registration and the end of the script can block runtime copying. Confirm the six hashes and preserve the child's actual error before attributing a generic verification exit code to a relaunch. If the package is already registered, use the standalone runtime synchronization workflow.
+
 ### Codex desktop updater logs
 
 Search recent files below `%LOCALAPPDATA%\Codex\Logs` only for updater-specific markers:

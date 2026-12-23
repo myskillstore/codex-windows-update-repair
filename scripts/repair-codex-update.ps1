@@ -73,6 +73,30 @@ function Get-CodexDesktopProcesses {
     return @($items)
 }
 
+function Close-CodexDesktopProcesses {
+    param([object[]]$Processes)
+
+    foreach ($process in $Processes) {
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+    }
+
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    do {
+        Start-Sleep -Milliseconds 500
+        $remaining = @(Get-CodexDesktopProcesses)
+    } while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline)
+
+    if ($remaining.Count -gt 0) {
+        throw "Codex desktop processes are still running after $WaitSeconds seconds. Fully close Codex before continuing."
+    }
+
+    # Allow child processes to exit and detect an immediate relaunch.
+    Start-Sleep -Seconds 2
+    if (@(Get-CodexDesktopProcesses).Count -gt 0) {
+        throw 'Codex reopened while waiting for shutdown. Fully close it before continuing.'
+    }
+}
+
 $packageBefore = Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue
 if (-not $packageBefore) {
     throw 'The OpenAI.Codex package is not registered for the current user.'
@@ -91,7 +115,7 @@ if ($desktopProcesses.Count -gt 0) {
 if (-not $Apply) {
     Write-Host ''
     Write-Host 'Preview only. No processes were stopped and no package registration was changed.'
-    Write-Host 'Plan: register the package, synchronize configured relocated runtimes, independently verify all six files and package status, then permit manual startup.'
+    Write-Host 'Plan: register the package, close the newly registered Codex desktop once if it reopens, synchronize configured relocated runtimes, independently verify all six files and package status, then permit manual startup.'
     Write-Host 'Verification also runs when the registered version does not advance. Apply saves a transcript; preview creates no files.'
     Write-Host 'Re-run from a standalone PowerShell or Windows Terminal with -Apply to continue.'
     return
@@ -107,7 +131,7 @@ if ($codexAncestor) {
 }
 
 $target = "highest staged package for $PackageFamilyName"
-$operation = 'Stop the Codex desktop app, register the package, back up and synchronize mismatched configured relocated runtimes and related existing config/user environment entries, and verify before startup'
+$operation = 'Stop the Codex desktop app, register the package, close the newly registered desktop once if it reopens during this update, back up and synchronize mismatched configured relocated runtimes and related existing config/user environment entries, and verify before startup'
 if (-not $PSCmdlet.ShouldProcess($target, $operation)) {
     return
 }
@@ -131,21 +155,7 @@ try {
     Write-Host "Execution log: $LogPath"
     Write-Host "Administrator privileges: $isAdministrator; starting version: $($packageBefore.Version)"
     $phase = 'close Codex'
-    foreach ($process in $desktopProcesses) {
-        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-    }
-
-    $deadline = (Get-Date).AddSeconds($WaitSeconds)
-    do {
-        Start-Sleep -Milliseconds 500
-        $remaining = @(Get-CodexDesktopProcesses)
-    } while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline)
-
-    if ($remaining.Count -gt 0) {
-        throw "Codex desktop processes are still running after $WaitSeconds seconds. Stop them in Task Manager and retry once."
-    }
-
-    Start-Sleep -Seconds 2
+    Close-CodexDesktopProcesses -Processes @(Get-CodexDesktopProcesses)
 
     $phase = 'register package'
     try {
@@ -167,30 +177,62 @@ try {
     }
     Write-Host "Registered version: $($packageAfter.Version). Runtime verification is pending; do not start Codex yet."
 
-    $phase = 'synchronize and verify runtime'
-    # An isolated -File process provides a real exit code and one structured success result.
-    # A thrown error, silent return, malformed output, or unsuccessful result cannot become success.
-    $gateOutput = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $gateScript -Apply -Json -BundledRepairScript $BundledRepairScript -ExpectedPackageVersion $packageAfter.Version.ToString()
-    if ($LASTEXITCODE -ne 0) { throw "Pre-start verification failed (exit $LASTEXITCODE)." }
-    try { $gateResult = $gateOutput | Out-String | ConvertFrom-Json -ErrorAction Stop }
-    catch { throw "Pre-start verification returned no valid result: $($_.Exception.Message)" }
-    if ($null -eq $gateResult -or $gateResult -is [array] -or $gateResult.SchemaVersion -ne 1 -or
-        $gateResult.Outcome -ne 'Verified' -or $gateResult.RuntimeVerified -isnot [bool] -or $gateResult.RuntimeVerified -ne $true -or
-        $gateResult.VerifiedFileCount -ne 6 -or
-        $gateResult.RuntimeMode -notin @('Relocated', 'AppX') -or
-        $gateResult.PackageVersion -ne $packageAfter.Version.ToString() -or
-        $gateResult.PackageStatus -ne 'Ok') {
-        throw 'Pre-start verification did not explicitly confirm the expected package and six runtime files.'
-    }
+    $relaunchHandled = $false
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $phase = 'check for post-registration relaunch'
+        $reopened = @(Get-CodexDesktopProcesses)
+        if ($reopened.Count -gt 0) {
+            if ($relaunchHandled) { throw 'Codex reopened again. Fully close it and rerun the standalone pre-start gate.' }
+            $livePackage = Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop
+            if (-not $livePackage -or $livePackage.Version.ToString() -ne $packageAfter.Version.ToString() -or $livePackage.Status.ToString() -ne 'Ok') {
+                throw 'The registered package changed or became unhealthy before relaunch recovery.'
+            }
+            $versionPattern = '\\OpenAI\.Codex_' + [regex]::Escape($packageAfter.Version.ToString()) + '_'
+            if (@($reopened | Where-Object { $_.Path -notmatch $versionPattern }).Count -gt 0) {
+                throw 'A desktop process belongs to an unexpected package version. Fully close Codex and inspect before continuing.'
+            }
+            $relaunchHandled = $true
+            Write-Host "Codex reopened after registration. Closing $($reopened.Count) desktop process(es) once before runtime verification."
+            Close-CodexDesktopProcesses -Processes $reopened
+        }
 
-    $phase = 'final package and process check'
-    $finalPackage = Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop
-    if (-not $finalPackage -or $finalPackage.Version.ToString() -ne $packageAfter.Version.ToString() -or
-        $finalPackage.Status.ToString() -ne 'Ok') {
-        throw 'The package changed or became unhealthy after runtime verification.'
-    }
-    if (@(Get-CodexDesktopProcesses).Count -gt 0) {
-        throw 'Codex reopened during verification. Close it and rerun the standalone pre-start gate.'
+        $phase = 'synchronize and verify runtime'
+        # Capture both streams so Windows PowerShell does not hide redirected native stderr.
+        $previousPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $gateOutput = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $gateScript -Apply -Json -BundledRepairScript $BundledRepairScript -ExpectedPackageVersion $packageAfter.Version.ToString() 2>&1
+            $gateExitCode = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $previousPreference }
+        $gateText = $gateOutput | Out-String
+        if ($gateExitCode -ne 0) {
+            Write-Host "Pre-start verification details (exit $gateExitCode):"
+            if (-not [string]::IsNullOrWhiteSpace($gateText)) { Write-Host $gateText.TrimEnd() }
+            if ($attempt -eq 1 -and -not $relaunchHandled -and $gateText -match 'CODEX_RUNTIME_RUNNING:' -and @(Get-CodexDesktopProcesses).Count -gt 0) {
+                continue
+            }
+            throw "Pre-start verification failed (exit $gateExitCode). See the preceding details."
+        }
+        try { $gateResult = $gateText | ConvertFrom-Json -ErrorAction Stop }
+        catch { throw "Pre-start verification returned no valid result: $($_.Exception.Message)" }
+        if ($null -eq $gateResult -or $gateResult -is [array] -or $gateResult.SchemaVersion -ne 1 -or
+            $gateResult.Outcome -ne 'Verified' -or $gateResult.RuntimeVerified -isnot [bool] -or $gateResult.RuntimeVerified -ne $true -or
+            $gateResult.VerifiedFileCount -ne 6 -or $gateResult.RuntimeMode -notin @('Relocated', 'AppX') -or
+            $gateResult.PackageVersion -ne $packageAfter.Version.ToString() -or $gateResult.PackageStatus -ne 'Ok') {
+            throw 'Pre-start verification did not explicitly confirm the expected package and six runtime files.'
+        }
+
+        $phase = 'final package and process check'
+        $finalPackage = Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop
+        if (-not $finalPackage -or $finalPackage.Version.ToString() -ne $packageAfter.Version.ToString() -or
+            $finalPackage.Status.ToString() -ne 'Ok') {
+            throw 'The package changed or became unhealthy after runtime verification.'
+        }
+        if (@(Get-CodexDesktopProcesses).Count -eq 0) { break }
+        if ($attempt -eq 2 -or $relaunchHandled) {
+            throw 'Codex reopened again during verification. Fully close it and rerun the standalone pre-start gate.'
+        }
     }
 
     [pscustomobject]@{

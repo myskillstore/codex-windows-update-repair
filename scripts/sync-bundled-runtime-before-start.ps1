@@ -21,8 +21,23 @@ function Get-BundledHealth {
     param([switch]$Repair)
     $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $BundledRepairScript, '-SkipCliInspection', '-Json')
     if ($Repair) { $arguments += '-RepairRuntimeDrift' } else { $arguments += '-InspectOnly' }
-    $output = & powershell.exe @arguments
-    if ($LASTEXITCODE -ne 0) { throw "Bundled runtime helper failed (exit $LASTEXITCODE). Do not start Codex until reviewed." }
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = & powershell.exe @arguments 2>&1
+        $helperExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($helperExitCode -ne 0) {
+        $details = ($output | Out-String).TrimEnd()
+        $message = "Bundled runtime helper failed (exit $helperExitCode). Do not start Codex until reviewed."
+        if ($details) { $message += [Environment]::NewLine + $details }
+        # The sibling helper has its own process guard immediately before writing files.
+        if ($Repair -and $details -match 'Codex processes are still running') {
+            $message = 'CODEX_RUNTIME_RUNNING: ' + $message
+        }
+        throw $message
+    }
     try { $report = $output | Out-String | ConvertFrom-Json -ErrorAction Stop }
     catch { throw "Bundled runtime helper returned invalid JSON: $($_.Exception.Message)" }
     if ($null -eq $report -or $report.SchemaVersion -ne 1) { throw 'Bundled runtime helper returned an unsupported or empty report.' }
@@ -63,11 +78,12 @@ function Assert-StaticHealth {
 }
 
 function Assert-CodexClosed {
-    # Never stop a desktop app that the Store or another updater unexpectedly relaunched.
+    # Standalone synchronization never stops processes. The authorized update orchestrator
+    # may handle one confirmed package-owned desktop relaunch and rerun this gate.
     $active = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
         $_.Name -in @('ChatGPT.exe', 'Codex.exe', 'codex.exe', 'node_repl.exe', 'codex-code-mode-host.exe')
     })
-    if ($active.Count -gt 0) { throw 'Codex or its runtime is running. Fully close it and rerun this synchronization from standalone PowerShell.' }
+    if ($active.Count -gt 0) { throw 'CODEX_RUNTIME_RUNNING: Codex or its runtime is running. Fully close it and rerun this synchronization from standalone PowerShell.' }
 }
 try {
     $before = Get-BundledHealth

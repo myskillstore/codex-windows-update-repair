@@ -5,7 +5,7 @@ Codex Windows Update Repair is an open-source skill for diagnosing and repairing
 
 [English README](README.en.md)
 
-当前版本：`v0.3.0`。更新默认执行运行时同步和独立校验，全部通过后才提示成功。
+当前版本：`v0.3.1`。更新默认执行运行时同步和独立校验，并能处理一次注册成功后的意外重启。
 
 ## 为什么需要它
 
@@ -24,6 +24,8 @@ Windows 上的 Codex 桌面版可能同时出现多个互相矛盾的状态：�
 修复阶段默认只预演。只有用户明确授权后，脚本才会关闭属于 Codex Windows 包的桌面进程，并尝试注册已经暂存的最高版本；它不会自动重置、卸载或删除 Codex 数据。
 
 如果安装配置了复制到包目录之外的运行时，仅注册新版还不够：新版界面可能继续调用旧 CLI，甚至以“无法加载组织设置”弹窗表现出来。更新脚本现在默认执行运行时同步和独立校验，六个文件与当前包匹配、AppX 状态正常且应用仍关闭后才输出 `Pre-start checks passed` 和升级成功提示。任何阶段失败都会返回非零退出码、提示不要启动，并保存执行日志；即使注册版本未变化，也会校验当前版本，但不会称为升级成功。
+
+Windows 也可能在注册成功后立刻重新启动 Codex，导致同步过程被占用的运行时阻止。新版脚本会在已授权的更新中识别并关闭刚注册版本的桌面进程一次，等待退出并继续同步校验；如果是在校验过程中发现重启，则最多重新校验一次。再次重启或出现其他错误时会停止，并将子脚本的原始错误一并写入执行日志。
 
 ## 适用范围
 
@@ -81,7 +83,7 @@ git clone https://github.com/myskillstore/codex-windows-update-repair.git `
 
 必须在独立的 Windows Terminal 或 PowerShell 中运行，不能使用 Codex 内置终端。
 
-须同时安装相邻的 `codex-windows-bundled-plugin-repair`。同步校验是默认必经步骤，旧命令中的 `-SyncBundledRuntime` 仍可使用，但省略或设为 false 都不会跳过校验。授权须涵盖更新，以及不一致运行时与相关配置/用户环境条目的备份、同步。未启用的重定位运行时不会被自动启用。
+须同时安装相邻的 `codex-windows-bundled-plugin-repair`。同步校验是默认必经步骤，旧命令中的 `-SyncBundledRuntime` 仍可使用，但省略或设为 false 都不会跳过校验。授权须涵盖更新、关闭一次意外重新启动的新版桌面进程，以及不一致运行时与相关配置/用户环境条目的备份、同步。未启用的重定位运行时不会被自动启用。
 
 先预演：
 

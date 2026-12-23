@@ -5,7 +5,7 @@ Codex Windows Update Repair is an open-source skill for diagnosing and repairing
 
 [中文说明](README.md)
 
-Current version: `v0.3.0`. Runtime synchronization and independent verification are mandatory before reporting update success.
+Current version: `v0.3.1`. Runtime synchronization and independent verification are mandatory before reporting update success. The repair can also recover from one unexpected desktop relaunch after registration.
 
 ## Why this exists
 
@@ -24,6 +24,8 @@ This skill builds an evidence timeline first, then distinguishes among:
 Repair is preview-only by default. After explicit user authorization, the script stops only desktop processes owned by the Codex Windows package and asks Windows to register the highest staged version. It does not reset, uninstall, or delete Codex data.
 
 When runtime overrides select copies outside the package, registration alone can leave a new Desktop calling an old CLI/backend, sometimes causing an "Unable to load organization settings" dialog. The repair now always synchronizes configured relocated runtimes and runs an independent verification before reporting success. All six files must match, the AppX package must remain healthy, and Desktop must remain closed. Failure returns a nonzero exit code, identifies the failed phase, saves a transcript, and tells the user not to start Codex. An unchanged version is still verified but is not reported as a new upgrade.
+
+Windows may also reopen Codex immediately after registration, blocking synchronization of the in-use runtime. During an authorized update, the repair can close the newly registered desktop once, wait for shutdown and continue verification. If it detects a relaunch during verification, it can rerun the gate once. Another relaunch or unrelated failure stops the workflow and retains the child's original error details in the transcript.
 
 ## When to use it
 
@@ -81,7 +83,7 @@ Review the report for sensitive information before sharing it.
 
 Run this from a standalone Windows Terminal or PowerShell window, never from the Codex integrated terminal.
 
-Install the sibling `codex-windows-bundled-plugin-repair` skill. Verification is mandatory: the compatibility switch `-SyncBundledRuntime` is still accepted, but omitting it or setting it to false cannot bypass the gate. Authorization covers registration and backup/synchronization of mismatched runtimes and related existing config/user-environment entries. Unused relocated runtimes are not enabled.
+Install the sibling `codex-windows-bundled-plugin-repair` skill. Verification is mandatory: the compatibility switch `-SyncBundledRuntime` is still accepted, but omitting it or setting it to false cannot bypass the gate. Authorization covers registration, closing the newly registered desktop once if it unexpectedly reopens, and backup/synchronization of mismatched runtimes and related existing config/user-environment entries. Unused relocated runtimes are not enabled.
 
 Preview first:
 

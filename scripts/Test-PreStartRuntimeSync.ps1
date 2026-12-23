@@ -7,7 +7,13 @@ function powershell.exe {
     $global:LASTEXITCODE = 0
     $state = $global:syncTestState
     $state.Calls++
-    if ($state.HelperFailureAt -eq $state.Calls) { $global:LASTEXITCODE = 7; return }
+    if ($state.HelperFailureAt -eq $state.Calls) {
+        $global:LASTEXITCODE = 7
+        if ($state.HelperFailureDetails) {
+            Write-Error $state.HelperFailureDetails -ErrorAction Continue
+        }
+        return
+    }
     if ($state.EmptyAt -eq $state.Calls) { return }
     if ($state.MalformedAt -eq $state.Calls) { 'not-json'; return }
     if ($args -contains '-RepairRuntimeDrift') {
@@ -46,7 +52,7 @@ function Reset-TestState {
     $global:syncTestState = @{
         Calls = 0; Repairs = 0; ProcessChecks = 0; PackageChecks = 0
         Processes = @(); LiveVersion = '1.2.3.0'; LiveStatus = 'Ok'; ChangeLiveVersion = $false
-        HelperFailureAt = 0; EmptyAt = 0; MalformedAt = 0; LeaveDrift = $false
+        HelperFailureAt = 0; HelperFailureDetails = ''; EmptyAt = 0; MalformedAt = 0; LeaveDrift = $false
         ChangeVersionAt = 0; DropFileAt = 0; Relaunch = $false
         Report = @{
             SchemaVersion = 1
@@ -66,10 +72,16 @@ function Set-TestDrift {
 }
 function Invoke-TestGate { & $gate @args -Json -BundledRepairScript $gate -ExpectedPackageVersion '1.2.3.0' }
 function Expect-Failure {
-    param([string]$Case, [scriptblock]$Action, [int]$ExpectedRepairs = 0)
+    param([string]$Case, [scriptblock]$Action, [int]$ExpectedRepairs = 0, [string]$ExpectedError)
     $failed = $false
     $output = New-Object 'System.Collections.Generic.List[string]'
-    try { & $Action 6>&1 | ForEach-Object { $output.Add([string]$_) } } catch { $failed = $true }
+    try { & $Action 6>&1 | ForEach-Object { $output.Add([string]$_) } }
+    catch {
+        $failed = $true
+        if ($ExpectedError -and $_.Exception.Message -notmatch $ExpectedError) {
+            throw "Missing expected error detail for $($Case): $($_.Exception.Message)"
+        }
+    }
     if (-not $failed) { throw "Expected failure: $Case." }
     if (($output -join "`n") -match 'Pre-start checks passed|"Outcome"\s*:\s*"Verified"') { throw "False success: $Case." }
     if ($global:syncTestState.Repairs -ne $ExpectedRepairs) { throw "Unexpected mutation count: $Case." }
@@ -126,7 +138,7 @@ $global:syncTestState.Report.CodexHome.NeedsRepair = $true
 Expect-Failure 'path mismatch' { Invoke-TestGate -Apply }
 Reset-TestState
 $global:syncTestState.Processes = @([pscustomobject]@{ Name = 'codex.exe' })
-Expect-Failure 'running process' { Invoke-TestGate -Apply }
+Expect-Failure 'running process' { Invoke-TestGate -Apply } -ExpectedError 'CODEX_RUNTIME_RUNNING:'
 Reset-TestState
 $global:syncTestState.LiveStatus = 'Modified'
 Expect-Failure 'bad AppX status' { Invoke-TestGate -Apply }
@@ -135,7 +147,7 @@ $global:syncTestState.ChangeLiveVersion = $true
 Expect-Failure 'live package changed' { Invoke-TestGate -Apply }
 Reset-TestState
 $global:syncTestState.Relaunch = $true
-Expect-Failure 'app relaunched' { Invoke-TestGate -Apply }
+Expect-Failure 'app relaunched' { Invoke-TestGate -Apply } -ExpectedError 'CODEX_RUNTIME_RUNNING:'
 Reset-TestState
 $global:syncTestState.HelperFailureAt = 1
 Expect-Failure 'initial helper exit' { Invoke-TestGate -Apply }
@@ -143,6 +155,16 @@ Reset-TestState
 Set-TestDrift
 $global:syncTestState.HelperFailureAt = 2
 Expect-Failure 'repair helper exit' { Invoke-TestGate -Apply }
+Reset-TestState
+Set-TestDrift
+$global:syncTestState.HelperFailureAt = 2
+$global:syncTestState.HelperFailureDetails = 'Codex processes are still running. Fully exit Codex, then run -RepairRuntimeDrift from PowerShell.'
+Expect-Failure 'helper detects relaunch before copy' { Invoke-TestGate -Apply } -ExpectedError '(?s)CODEX_RUNTIME_RUNNING:.*Codex processes are still running'
+Reset-TestState
+Set-TestDrift
+$global:syncTestState.HelperFailureAt = 2
+$global:syncTestState.HelperFailureDetails = 'Mock copy access error'
+Expect-Failure 'helper stderr preserved' { Invoke-TestGate -Apply } -ExpectedError 'Mock copy access error'
 Reset-TestState
 $global:syncTestState.MalformedAt = 1
 Expect-Failure 'invalid helper JSON' { Invoke-TestGate -Apply }
@@ -172,4 +194,4 @@ Set-TestDrift
 $global:syncTestState.EmptyAt = 3
 Expect-Failure 'empty final inspection after repair' { Invoke-TestGate -Apply } -ExpectedRepairs 1
 
-Write-Output 'PASS: 26 pre-start scenarios; preview, repair, independent rehash, hash/schema failures, nonzero exits, relaunch, and package changes.'
+Write-Output 'PASS: 28 pre-start scenarios; preview, repair, independent rehash, hash/schema failures, nonzero exits, relaunch, detailed errors, and package changes.'
